@@ -127,15 +127,15 @@ async def score_user_bind(bot: Bot, ev: Event):
         return await bot.send(_format_msg(msg_map.get(code, "绑定失败，请稍后再试"), is_group), at_sender=is_group)
 
     if "切换" in ev.command or "切換" in ev.command:
-        if not uid:
-            return await bot.send(_format_msg(f"请使用【{PREFIXES[0]}分析切换 UID】进行切换", is_group), at_sender=is_group)
-        retcode = await ScoreUser.switch_uid_by_game(user_id, ev.bot_id, uid)
+        retcode = await ScoreUser.switch_uid_by_game(user_id, ev.bot_id, uid or None)
         if retcode == 0:
             cur_uid = await ScoreUser.get_uid_by_game(user_id, ev.bot_id)
             return await bot.send(_format_msg(f"已切换当前分析UID为[{cur_uid}]", is_group), at_sender=is_group)
+        if retcode == -1:
+            return await bot.send(_format_msg("尚未绑定任何UID", is_group), at_sender=is_group)
         if retcode == -3:
             return await bot.send(_format_msg("当前仅绑定一个UID，无需切换", is_group), at_sender=is_group)
-        return await bot.send(_format_msg("尚未绑定该UID或未绑定任何UID", is_group), at_sender=is_group)
+        return await bot.send(_format_msg(f"尚未绑定该UID[{uid}]", is_group), at_sender=is_group)
 
     if "查看" in ev.command:
         uid_list = await ScoreUser.get_uid_list_by_game(user_id, ev.bot_id)
