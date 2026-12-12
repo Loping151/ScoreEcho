@@ -6,6 +6,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from gsuid_core.utils.database.base_models import Bind, BaseIDModel, with_session
 from gsuid_core.webconsole.mount_app import GsAdminModel, PageSchema, site
 
+try:
+    from gsuid_core.utils.database.base_models import with_read_session
+except ImportError:
+    with_read_session = with_session
+
 
 class ScoreUser(Bind, table=True):
     __table_args__: Dict[str, Any] = {"extend_existing": True}
@@ -26,7 +31,7 @@ class ScoreLangSettings(BaseIDModel, table=True):
     lang: str = Field(default="", title="语言设置")
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_lang(
         cls: Type[T_ScoreLangSettings],
         session: AsyncSession,
