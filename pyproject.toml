@@ -13,3 +13,7 @@ license = {text = "MIT"}
 
 [tool.pdm]
 distribution = false
+
+[tool.gsuid]
+require_plugins = []
+recommend_plugins = [{ id = "XutheringWavesUID", default_checked = false }]
