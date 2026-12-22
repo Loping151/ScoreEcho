@@ -247,6 +247,9 @@ async def score_set_role_info(bot: Bot, ev: Event):
         "共鸣模态": "换模态",
         "模態": "换模态",
         "模态": "换模态",
+        "防禦": "防御",
+        "檔": "档",
+        "級": "级",
     }
     for key, value in replacements.items():
         info = re.sub(rf"(?<!换){key}", value, info)
