@@ -2,9 +2,10 @@ import asyncio
 import base64
 import json
 import math
+import re
 from io import BytesIO
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 import httpx
 from PIL import Image
@@ -136,22 +137,30 @@ def _get_alias_path() -> Path:
     return CHAR_ALIAS_PATH  # 返回默认路径（即使不存在）
 
 
-def _replace_alias(command_str: str, alias_path: Path) -> str:
-    matched_name = None
+def _replace_alias(command_str: str, alias_path: Path) -> Tuple[str, Optional[str]]:
+    """把「换」之前的角色别名换成角色名；「换」之后的武器、合鸣、声骸名不动"""
+    names: Dict[str, str] = {}
     try:
         with open(alias_path, "r", encoding="utf-8") as f:
-            alias_data = json.load(f)
-        for char_name, alias_list in alias_data.items():
-            for alias in sorted(alias_list, key=len, reverse=True):
-                if alias in command_str:
-                    command_str = command_str.replace(alias, char_name)
-                    logger.info(f"[鸣潮评分·别名] 替换别名: {alias} -> {char_name}")
-                    matched_name = char_name
-                    break
+            for char_name, aliases in json.load(f).items():
+                for alias in filter(None, aliases):
+                    names.setdefault(alias, char_name)
     except Exception as e:
         logger.error(f"[鸣潮评分·别名] 加载本地别名文件失败: {e}")
-    return command_str, matched_name
+    if not names:
+        return command_str, None
 
+    pattern = "|".join(
+        rf"(?<![a-zA-Z]){re.escape(alias)}(?![a-zA-Z])" if alias.isascii() else re.escape(alias)
+        for alias in sorted(names, key=len, reverse=True)
+    )
+    role_end = re.search(r"[换換]|$", command_str).start()
+    match = re.compile(pattern).search(command_str, 0, role_end)
+    if not match:
+        return command_str, None
+    char_name = names[match[0]]
+    logger.info(f"[鸣潮评分·别名] 替换别名: {match[0]} -> {char_name}")
+    return command_str[: match.start()] + char_name + command_str[match.end() :], char_name
 
 
 def _extract_role_from_command(command_str: str) -> str:
