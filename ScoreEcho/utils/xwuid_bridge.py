@@ -6,6 +6,7 @@
 - ``fetch_baseinfo``：拉 launcher SDK 玩家基础信息(24h 内存缓存)
 - ``get_avatar_url``：从 Event 解析头像 URL(QQ 官机 / onebot 通用)
 - ``custom_weight_fields``：按 xwuid 的自定义权重设置组装评分请求字段
+- ``equipped_panel``：取该角色当前面板，供评分服务算换上这件声骸后的综合评分
 
 xwuid 不存在时所有方法降级为不可用 / None,不影响 ScoreEcho 主功能。
 """
@@ -166,3 +167,38 @@ async def custom_weight_fields(
         logger.exception("[鸣潮评分·桥接] 读取自定义权重设置失败")
         return fields, []
     return fields, plan.notices
+
+
+def _slim(value: Any) -> Any:
+    """清空长描述和图片地址，计算用不到"""
+    if isinstance(value, dict):
+        return {k: _slim(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_slim(v) for v in value]
+    if isinstance(value, str) and (len(value) > 40 or value.startswith("http")):
+        return ""
+    return value
+
+
+async def equipped_panel(ev: Event, uid: Optional[str], role_name: Optional[str]) -> Optional[Dict[str, Any]]:
+    """该角色本地面板，先看当前 UID 再看 xwuid 绑定的；没装 xwuid、没有面板或声骸不满五件时返回 None"""
+    if not role_name:
+        return None
+    try:
+        from plugins.XutheringWavesUID.XutheringWavesUID.utils import custom_weight as cw
+        from plugins.XutheringWavesUID.XutheringWavesUID.utils.name_convert import char_name_to_char_id
+        from plugins.XutheringWavesUID.XutheringWavesUID.utils.char_info_utils import get_char_detail_for_id
+    except ImportError:
+        return None
+    try:
+        char_id = char_name_to_char_id(role_name)
+        if not char_id:
+            return None
+        for one in dict.fromkeys((uid, await cw.bound_uid(ev))):
+            detail = await get_char_detail_for_id(one, char_id) if one else None
+            echoes = detail.phantomData.equipPhantomList if detail and detail.phantomData else None
+            if echoes and sum(1 for e in echoes if e and e.phantomProp) >= 5:
+                return _slim(detail.model_dump())
+    except Exception:
+        logger.exception("[鸣潮评分·桥接] 读取角色面板失败")
+    return None

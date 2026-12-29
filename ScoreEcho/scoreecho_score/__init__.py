@@ -5,7 +5,8 @@ import math
 import re
 from io import BytesIO
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
+from urllib.parse import urljoin
 
 import httpx
 from PIL import Image
@@ -23,6 +24,7 @@ from ..utils.char_utils import PATTERN, alias_to_char_name_optional
 from ..utils.xwuid_bridge import (
     CW_PATTERN,
     custom_weight_fields,
+    equipped_panel,
     fetch_baseinfo,
     find_xwuid_net_uid,
     get_avatar_url,
@@ -393,6 +395,31 @@ async def _send_weight_notices(bot: Bot, notices: list[str]) -> None:
         logger.warning(f"[鸣潮评分] 权重提示发送失败: {e}")
 
 
+async def _send_replace_hint(
+    bot: Bot, ev: Event, uid: Optional[str], headers: Dict[str, str], data: Dict[str, Any]
+) -> None:
+    """评分的声骸能换掉该角色身上哪一个，有提升才发"""
+    character = data.get("matched_character")
+    equipped = await equipped_panel(ev, uid, character)
+    if not equipped:
+        return
+    try:
+        async with httpx.AsyncClient(timeout=10.0, verify=_SSL_CONTEXT) as client:
+            response = await client.post(
+                urljoin(seconfig.get_config("endpoint").data, "replace_hint"),
+                headers=headers,
+                json={"character": character, "equipped": equipped, "echoes": data["echoes"]},
+            )
+            response.raise_for_status()
+            hint = response.json().get("replace_hint")
+    except Exception as e:
+        logger.warning(f"[鸣潮评分·评分] 获取替换提示失败: {e}")
+        return
+    if hint:
+        is_group = ev.group_id is not None
+        await bot.send(_format_msg(f"[鸣潮] {hint}", is_group), at_sender=is_group)
+
+
 def _http_error_msg(e: httpx.HTTPStatusError) -> str:
     try:
         detail = e.response.json().get("detail", "无详细信息")
@@ -494,6 +521,7 @@ async def score_phantom_handler(bot: Bot, ev: Event):
     payload: Dict[str, object] = {
         "command_str": command_str,
         "images_base64": images_b64,
+        "with_echoes": True,
     }
     templates = _get_score_templates()
     if templates:
@@ -531,6 +559,8 @@ async def score_phantom_handler(bot: Bot, ev: Event):
             if result_image_b64:
                 result_image_data = base64.b64decode(result_image_b64)
                 await bot.send(result_image_data)
+                if data.get("echoes"):
+                    await _send_replace_hint(bot, ev, uid, headers, data)
             else:
                 await bot.send(_format_msg(f"处理完成，但未能生成图片：\n{message}", is_group), at_sender=is_group)
 
