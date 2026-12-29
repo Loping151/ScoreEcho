@@ -395,13 +395,13 @@ async def _send_weight_notices(bot: Bot, notices: list[str]) -> None:
         logger.warning(f"[鸣潮评分] 权重提示发送失败: {e}")
 
 
-async def _send_replace_hint(
-    bot: Bot, ev: Event, uid: Optional[str], client: httpx.AsyncClient, headers: Dict[str, str], data: Dict[str, Any]
-) -> None:
-    """评分的声骸能换掉该角色身上哪一个，有提升才发"""
+async def _fetch_replace_hint(
+    ev: Event, uid: Optional[str], client: httpx.AsyncClient, headers: Dict[str, str], data: Dict[str, Any]
+) -> Optional[str]:
+    """评分的声骸能换掉该角色身上哪一个，没有提升返回 None"""
     equipped = await equipped_panel(ev, uid, data.get("matched_character"))
     if not equipped:
-        return
+        return None
     try:
         response = await client.post(
             urljoin(seconfig.get_config("endpoint").data, "replace_hint"),
@@ -410,13 +410,10 @@ async def _send_replace_hint(
             timeout=10.0,
         )
         response.raise_for_status()
-        hint = response.json().get("replace_hint")
+        return response.json().get("replace_hint")
     except Exception as e:
         logger.warning(f"[鸣潮评分·评分] 获取替换提示失败: {e}")
-        return
-    if hint:
-        is_group = ev.group_id is not None
-        await bot.send(_format_msg(f"[鸣潮] {hint}", is_group), at_sender=is_group)
+        return None
 
 
 def _http_error_msg(e: httpx.HTTPStatusError) -> str:
@@ -539,6 +536,10 @@ async def score_phantom_handler(bot: Bot, ev: Event):
     payload.update(weight_fields)
     await _send_weight_notices(bot, notices)
 
+    equipped = await equipped_panel(ev, uid, matched_name)
+    if equipped:
+        payload["equipped"] = equipped
+
     try:
         async with httpx.AsyncClient(timeout=60.0, verify=_SSL_CONTEXT) as client:
             response = await client.post(
@@ -558,8 +559,11 @@ async def score_phantom_handler(bot: Bot, ev: Event):
             if result_image_b64:
                 result_image_data = base64.b64decode(result_image_b64)
                 await bot.send(result_image_data)
-                if data.get("replace_id"):
-                    await _send_replace_hint(bot, ev, uid, client, headers, data)
+                hint = data.get("replace_hint")
+                if data.get("replace_id") and data.get("matched_character") != matched_name:
+                    hint = await _fetch_replace_hint(ev, uid, client, headers, data)
+                if hint:
+                    await bot.send(_format_msg(f"[鸣潮] {hint}", is_group), at_sender=is_group)
             else:
                 await bot.send(_format_msg(f"处理完成，但未能生成图片：\n{message}", is_group), at_sender=is_group)
 
