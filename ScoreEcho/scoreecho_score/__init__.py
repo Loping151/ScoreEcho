@@ -396,22 +396,21 @@ async def _send_weight_notices(bot: Bot, notices: list[str]) -> None:
 
 
 async def _send_replace_hint(
-    bot: Bot, ev: Event, uid: Optional[str], headers: Dict[str, str], data: Dict[str, Any]
+    bot: Bot, ev: Event, uid: Optional[str], client: httpx.AsyncClient, headers: Dict[str, str], data: Dict[str, Any]
 ) -> None:
     """评分的声骸能换掉该角色身上哪一个，有提升才发"""
-    character = data.get("matched_character")
-    equipped = await equipped_panel(ev, uid, character)
+    equipped = await equipped_panel(ev, uid, data.get("matched_character"))
     if not equipped:
         return
     try:
-        async with httpx.AsyncClient(timeout=10.0, verify=_SSL_CONTEXT) as client:
-            response = await client.post(
-                urljoin(seconfig.get_config("endpoint").data, "replace_hint"),
-                headers=headers,
-                json={"character": character, "equipped": equipped, "echoes": data["echoes"]},
-            )
-            response.raise_for_status()
-            hint = response.json().get("replace_hint")
+        response = await client.post(
+            urljoin(seconfig.get_config("endpoint").data, "replace_hint"),
+            headers=headers,
+            json={"replace_id": data["replace_id"], "equipped": equipped},
+            timeout=10.0,
+        )
+        response.raise_for_status()
+        hint = response.json().get("replace_hint")
     except Exception as e:
         logger.warning(f"[鸣潮评分·评分] 获取替换提示失败: {e}")
         return
@@ -521,7 +520,7 @@ async def score_phantom_handler(bot: Bot, ev: Event):
     payload: Dict[str, object] = {
         "command_str": command_str,
         "images_base64": images_b64,
-        "with_echoes": True,
+        "with_replace_id": True,
     }
     templates = _get_score_templates()
     if templates:
@@ -559,8 +558,8 @@ async def score_phantom_handler(bot: Bot, ev: Event):
             if result_image_b64:
                 result_image_data = base64.b64decode(result_image_b64)
                 await bot.send(result_image_data)
-                if data.get("echoes"):
-                    await _send_replace_hint(bot, ev, uid, headers, data)
+                if data.get("replace_id"):
+                    await _send_replace_hint(bot, ev, uid, client, headers, data)
             else:
                 await bot.send(_format_msg(f"处理完成，但未能生成图片：\n{message}", is_group), at_sender=is_group)
 
