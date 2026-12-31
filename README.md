@@ -4,7 +4,7 @@
 
 > 建议先安装 `XutheringWavesUID` 主插件再装本插件。本插件软依赖于 XutheringWavesUID（资源文件、别名表、`分析登录` 国际服登录命令、自动 UID 同步等都依赖它）；主插件未装时本插件仍可独立运行，但部分功能会缺失或退化为占位提示。
 
-需要在控制台填写`xwtoken`，群里直接戳我就行
+需要在控制台填写`xwtoken`，群里直接戳我就行：QQ 群 1104111054 或 [Discord](https://discord.gg/7yzQKRMYTM)（选择开发者身份验证），入群问题都是 [这里](https://github.com/Loping151/XutheringWavesUID/tree/main/assets) 的 md 文件名，不带拓展名
 
 api二次开发要求：上传图片大小不能超过1mb每张，速率不得超过10fps。主要是为了支持引用回复，或者直接修改
 
