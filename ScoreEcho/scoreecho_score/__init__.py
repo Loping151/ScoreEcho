@@ -20,6 +20,9 @@ from ..scoreecho_config.config import seconfig
 from ..utils.database.models import ScoreUser, ScoreLangSettings
 from ..utils.resource import CHAR_ALIAS_PATH, XW_CHAR_ALIAS_PATH, get_user_dir
 from ..utils.charlist_draw import draw_charlist_image
+from ..utils import recent
+from ..utils.button import ScoreButton, can_fill, has_buttons, label
+from ..utils.recent import REF_PATTERN, split_ref
 from ..utils.char_utils import PATTERN, alias_to_char_name_optional
 from ..utils.xwuid_bridge import (
     CW_PATTERN,
@@ -221,6 +224,136 @@ async def _encode_images(upload_images):
     return images_b64
 
 
+async def _load_images(bot: Bot, ev: Event, ref: str, saved: Optional[Path] = None) -> list[str]:
+    """本次发的图 > 按钮编号对应的图 > 已存面板的原图；都没有就回一句，返回空"""
+    is_group = ev.group_id is not None
+    try:
+        images = await _encode_images(await get_image(ev))
+        if images:
+            return images
+    except httpx.RequestError as e:
+        logger.error(f"[鸣潮评分] 下载图片失败: {e}")
+        await bot.send(_format_msg("下载图片失败，请稍后再试。", is_group), at_sender=is_group)
+        return []
+    except Exception as e:
+        logger.error(f"[鸣潮评分] 图片处理失败: {e}")
+        await bot.send(_format_msg("图片处理失败，请稍后再试。", is_group), at_sender=is_group)
+        return []
+    images = recent.load(ref).get("images") if ref else _load_result_data(saved).get("images") if saved else None
+    if not images:
+        msg = "这张截图过期了，请重新发图" if ref else "请在发送命令的同时附带声骸截图哦"
+        await bot.send(_format_msg(msg, is_group), at_sender=is_group)
+    return images or []
+
+
+async def rerun(bot: Bot, ev: Event, ref: str, kind: str = "") -> bool:
+    """换了语言、配置或刚绑定 UID，把编号对应的那次重做一遍；过期返回 False"""
+    record = recent.load(ref)
+    if not record:
+        return False
+    if (kind or record["kind"]) == "分析":
+        await run_analysis(bot, ev, await _resolve_score_uid(ev), record["command"], record["images"])
+    else:
+        await run_score(bot, ev, record["command"], record["images"])
+    return True
+
+
+def _source_path(user_dir: Path, char: str) -> Path:
+    return user_dir / f"{char}.source.json"
+
+
+def _save_panel(user_dir: Path, char: str, image: bytes, scores: Optional[list], images_b64: list[str]) -> None:
+    """面板图、分数和原图一起存，之后不发图也能重算"""
+    user_dir.mkdir(parents=True, exist_ok=True)
+    (user_dir / f"{char}.webp").write_bytes(image)
+    _source_path(user_dir, char).write_text(json.dumps({"images": images_b64}), encoding="utf-8")
+    if scores is not None:
+        result_path = user_dir / "result.json"
+        _save_result_data(result_path, {**_load_result_data(result_path), char: scores})
+
+
+_NO_ROLE_RE = re.compile(r"\s*(?:$|[换換]|cw_|[134]\s*c|c(?:ost)?\s*[134])", re.IGNORECASE)
+
+
+def _config_button(char: str, info: str, lang: str, ref: str = "") -> ScoreButton:
+    """点了弹输入框，默认填着现在的配置"""
+    default = re.sub(r"[换:{}]", "", info) or "角色满链 武器满精"
+    return ScoreButton(label("config", lang), f"分析设置{char}信息 {{配置:{default}}} {ref}".strip())
+
+
+async def _ask_bind(bot: Bot, ev: Event, record: Dict[str, Any]) -> None:
+    is_group = ev.group_id is not None
+    msg = _format_msg("请先使用分析绑定UID", is_group)
+    if not can_fill(ev):
+        return await bot.send(msg, at_sender=is_group)
+    ref = await asyncio.to_thread(recent.save, {"user_id": ev.user_id, **record})
+    lang = await ScoreLangSettings.get_lang(ev.user_id)
+    await bot.send_option(msg, [ScoreButton(label("bind", lang), f"分析绑定{{UID}} {ref}")], at_sender=is_group)
+
+
+async def _send_result(
+    bot: Bot, ev: Event, uid: Optional[str], data: Dict[str, Any], record: Dict[str, Any], role_name: str = ""
+) -> None:
+    """发结果图。分析时写了角色(role_name)就存成面板；有按钮的平台上，已有不同的面板先问要不要换"""
+    image = base64.b64decode(data["result_image_base64"])
+    char, scores = data.get("matched_character") or role_name, data.get("score_results")
+    user_dir = get_user_dir(ev.user_id, uid) if uid else None
+    old = _load_result_data(user_dir / "result.json").get(char) if user_dir else None
+    buttons_on = has_buttons(ev)
+
+    pending = scores is not None and not (role_name and (not buttons_on or old in (None, scores)))
+    if role_name and user_dir and not pending:
+        await asyncio.to_thread(_save_panel, user_dir, char, image, scores, record["images"])
+    if not buttons_on:
+        return await bot.send(image)
+
+    record["user_id"] = ev.user_id
+    if scores is not None and _NO_ROLE_RE.match(record["command"]):
+        record["command"] = f"{char} {record['command']}".strip()  # 重做时按这次认出的角色
+    if pending:
+        record["panel"] = {"char": char, "scores": scores, "image": data["result_image_base64"]}
+    ref = await asyncio.to_thread(recent.save, record)
+
+    lang = await ScoreLangSettings.get_lang(ev.user_id)
+    buttons = []
+    if pending:
+        text = label("replace", lang) + f" {sum(old):.1f} → {sum(scores):.1f}" if old else label("save", lang)
+        buttons.append(ScoreButton(text, f"分析保存面板 {ref}"))
+    if can_fill(ev):
+        buttons.append(ScoreButton(label("role", lang), f"{record['kind']}{{角色}} {ref}"))
+        if user_dir and scores is not None:
+            info = _load_char_info(user_dir / "char_info.json").get(char, "")
+            buttons.append(_config_button(char, info, lang, ref))
+    if user_dir and scores is not None:
+        buttons.append(ScoreButton(label("panels", lang), "分析练度"))
+    buttons.append(ScoreButton("Language", f"分析设置语言 {ref}"))
+    await bot.send_option(image, buttons)
+
+
+@sv_phantom_panel.on_regex(rf"^分析保存面板\s*(?P<ref>{REF_PATTERN})$", block=True)
+async def save_panel_handler(bot: Bot, ev: Event):
+    is_group = ev.group_id is not None
+    return await save_pending(bot, ev, recent.load(ev.regex_dict["ref"]), is_group)
+
+
+async def save_pending(bot: Bot, ev: Event, record: Dict[str, Any], is_group: bool) -> None:
+    panel = record.get("panel")
+    if not panel:
+        return await bot.send(_format_msg("这张面板过期了，请重新发图", is_group), at_sender=is_group)
+    if record["user_id"] != ev.user_id:
+        return await bot.send(_format_msg("这是别人的面板，存自己的请发自己的截图", is_group), at_sender=is_group)
+    uid = await _resolve_score_uid(ev)
+    if not uid:
+        return await _ask_bind(bot, ev, record)
+    char = panel["char"]
+    await asyncio.to_thread(
+        _save_panel, get_user_dir(ev.user_id, uid), char, base64.b64decode(panel["image"]), panel["scores"], record["images"]
+    )
+    lang = await ScoreLangSettings.get_lang(ev.user_id)
+    buttons = [ScoreButton(label("view", lang), f"分析{char}面板"), ScoreButton(label("panels", lang), "分析练度")]
+    await bot.send_option(_format_msg(f"{char}面板已保存", is_group), buttons, at_sender=is_group)
+
+
 async def _get_bound_uid(ev: Event) -> Optional[str]:
     return await ScoreUser.get_uid_by_game(ev.user_id, ev.bot_id)
 
@@ -301,8 +434,14 @@ async def score_role_panel(bot: Bot, ev: Event):
     panel_path = user_dir / f"{role_name}.webp"
     if not panel_path.exists():
         return await bot.send(_format_msg("用户没有该角色面板图片，请使用分析指令获取", is_group), at_sender=is_group)
-    with open(panel_path, "rb") as f:
-        await bot.send(f.read())
+    buttons = []
+    if _source_path(user_dir, role_name).exists():
+        lang = await ScoreLangSettings.get_lang(ev.user_id)
+        buttons.append(ScoreButton(label("redo", lang), f"分析{role_name}"))
+        if can_fill(ev):
+            info = _load_char_info(user_dir / "char_info.json").get(role_name, "")
+            buttons.append(_config_button(role_name, info, lang))
+    await bot.send_option(panel_path.read_bytes(), buttons)
 
 
 @sv_phantom_panel.on_regex(
@@ -337,6 +476,7 @@ async def delete_role_panel(bot: Bot, ev: Event):
     if panel_exists:
         try:
             panel_path.unlink()
+            _source_path(user_dir, role_name).unlink(missing_ok=True)
             logger.info(f"[鸣潮评分·删除面板] 已删除面板图片: {panel_path}")
         except Exception as e:
             logger.error(f"[鸣潮评分·删除面板] 删除面板图片失败: {e}")
@@ -463,7 +603,8 @@ async def score_phantom_rank(bot: Bot, ev: Event):
             msg_lines.append(f"{role_name}: 数据格式异常")
 
     msg = "\n".join(msg_lines)
-    return await bot.send(msg, at_sender=False)
+    buttons = [ScoreButton(name, f"分析{name}面板") for name in result_data if (user_dir / f"{name}.webp").exists()]
+    return await bot.send_option(msg, buttons)
 
 @sv_phantom_score.on_command(("评分", "評分", "查分", "pf"), block=True)
 @sv_phantom_score.on_regex(
@@ -480,26 +621,19 @@ async def score_phantom_handler(bot: Bot, ev: Event):
         await bot.send(_format_msg(alias_error, is_group), at_sender=is_group)
         return
 
-    upload_images = await get_image(ev)
-    if not upload_images:
-        await bot.send(_format_msg("请在发送命令的同时附带需要评分的声骸截图哦", is_group), at_sender=is_group)
-        return
-
-    try:
-        images_b64 = await _encode_images(upload_images)
-    except httpx.RequestError as e:
-        logger.error(f"[鸣潮评分·评分] 下载图片失败: {e}")
-        await bot.send(_format_msg("下载图片失败，请稍后再试。", is_group), at_sender=is_group)
-        return
-    except Exception as e:
-        logger.error(f"[鸣潮评分·评分] 图片处理失败: {e}")
-        await bot.send(_format_msg("图片处理失败，请稍后再试。", is_group), at_sender=is_group)
-        return
-
     if ev.regex_group:
         command_str = ' '.join(g for g in ev.regex_group if g)
     else:
         command_str = ev.text.strip()
+    command_str, ref = split_ref(command_str)
+    images_b64 = await _load_images(bot, ev, ref)
+    if images_b64:
+        await run_score(bot, ev, command_str, images_b64)
+
+
+async def run_score(bot: Bot, ev: Event, command_str: str, images_b64: list[str]) -> None:
+    is_group = ev.group_id is not None
+    text = command_str
     command_str, explicit_cw = split_weight_id(command_str)
 
     alias_path = _get_local_alias_path()
@@ -557,8 +691,7 @@ async def score_phantom_handler(bot: Bot, ev: Event):
             logger.info(f"[鸣潮评分·评分] API 响应消息: {message}")
 
             if result_image_b64:
-                result_image_data = base64.b64decode(result_image_b64)
-                await bot.send(result_image_data)
+                await _send_result(bot, ev, uid, data, {"kind": "评分", "command": text, "images": images_b64})
                 hint = data.get("replace_hint")
                 if data.get("replace_id") and data.get("matched_character") != matched_name:
                     hint = await _fetch_replace_hint(ev, uid, client, headers, data)
@@ -584,33 +717,30 @@ async def score_phantom_handler(bot: Bot, ev: Event):
 @sv_phantom_analysis.on_command(("分析",), block=True)
 async def analyze_phantom_handler(bot: Bot, ev: Event):
     is_group = ev.group_id is not None
-    uid = await _resolve_score_uid(ev)
-    if not uid:
-        await bot.send(_format_msg("请先使用分析绑定UID后再进行分析", is_group), at_sender=is_group)
-        return
-
     alias_error = _check_alias_path()
     if alias_error:
         await bot.send(_format_msg(alias_error, is_group), at_sender=is_group)
         return
 
-    upload_images = await get_image(ev)
-    if not upload_images:
-        await bot.send(_format_msg("请在发送命令的同时附带需要分析的声骸截图哦", is_group), at_sender=is_group)
+    command_str, ref = split_ref(ev.text.strip())
+    uid = await _resolve_score_uid(ev)
+    saved = None
+    if uid and command_str:
+        name = _replace_alias(split_weight_id(command_str)[0], _get_alias_path())[1]
+        saved = name and _source_path(get_user_dir(ev.user_id, uid), name)
+    images_b64 = await _load_images(bot, ev, ref, saved)
+    if images_b64:
+        await run_analysis(bot, ev, uid, command_str, images_b64)
+
+
+async def run_analysis(bot: Bot, ev: Event, uid: Optional[str], command_str: str, images_b64: list[str]) -> None:
+    is_group = ev.group_id is not None
+    text = command_str
+    if not uid:
+        await _ask_bind(bot, ev, {"kind": "分析", "command": text, "images": images_b64})
         return
 
-    try:
-        images_b64 = await _encode_images(upload_images)
-    except httpx.RequestError as e:
-        logger.error(f"[鸣潮评分·分析] 下载图片失败: {e}")
-        await bot.send(_format_msg("下载图片失败，请稍后再试。", is_group), at_sender=is_group)
-        return
-    except Exception as e:
-        logger.error(f"[鸣潮评分·分析] 图片处理失败: {e}")
-        await bot.send(_format_msg("图片处理失败，请稍后再试。", is_group), at_sender=is_group)
-        return
-
-    command_str, explicit_cw = split_weight_id(ev.text.strip())
+    command_str, explicit_cw = split_weight_id(command_str)
     has_args = bool(command_str)
     alias_path = _get_local_alias_path()
     matched_name = None
@@ -664,25 +794,12 @@ async def analyze_phantom_handler(bot: Bot, ev: Event):
             data = response.json()
             message = data.get("message")
             result_image_b64 = data.get("result_image_base64")
-            score_results = data.get("score_results")
-            matched_character = data.get("matched_character")
 
             logger.info(f"[鸣潮评分·分析] API 响应消息: {message}")
 
             if result_image_b64:
-                result_image_data = base64.b64decode(result_image_b64)
-                if role_name and has_args:
-                    user_dir = get_user_dir(ev.user_id, uid)
-                    user_dir.mkdir(parents=True, exist_ok=True)
-                    panel_path = user_dir / f"{matched_character}.webp"
-                    with open(panel_path, "wb") as f:
-                        f.write(result_image_data)
-                    if score_results is not None:
-                        result_path = user_dir / "result.json"
-                        result_data = _load_result_data(result_path)
-                        result_data[role_name] = score_results
-                        _save_result_data(result_path, result_data)
-                await bot.send(result_image_data)
+                record = {"kind": "分析", "command": text, "images": images_b64}
+                await _send_result(bot, ev, uid, data, record, role_name if has_args else "")
             else:
                 await bot.send(_format_msg(f"处理完成，但未能生成图片：\n{message}", is_group), at_sender=is_group)
 

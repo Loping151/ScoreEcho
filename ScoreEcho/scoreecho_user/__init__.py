@@ -9,9 +9,13 @@ from gsuid_core.sv import SV, get_plugin_prefixs
 from gsuid_core.data_store import get_res_path
 
 from ..scoreecho_config.config import seconfig
-from ..utils.database.models import ScoreUser
+from ..utils.database.models import ScoreLangSettings, ScoreUser
 from ..utils.resource import CHAR_ALIAS_PATH, XW_CHAR_ALIAS_PATH, get_user_dir
+from ..utils import recent
+from ..utils.button import LANGS, ScoreButton, has_buttons, label
+from ..utils.recent import REF_PATTERN, split_ref
 from ..utils.char_utils import PATTERN, alias_to_char_name_optional
+from ..scoreecho_score import rerun, save_pending
 from ..utils.xwuid_bridge import email_login_entry as _xw_email_login_entry
 
 PREFIXES = get_plugin_prefixs("ScoreEcho")
@@ -109,7 +113,8 @@ def _format_msg(msg: str, is_group: bool) -> str:
 )
 async def score_user_bind(bot: Bot, ev: Event):
     is_group = ev.group_id is not None
-    uid = ''.join(filter(str.isdigit, ev.text.strip()))
+    text, ref = split_ref(ev.text)
+    uid = ''.join(filter(str.isdigit, text))
     user_id = ev.user_id
 
     if "绑定" in ev.command or "綁定" in ev.command:
@@ -118,6 +123,11 @@ async def score_user_bind(bot: Bot, ev: Event):
         code = await ScoreUser.insert_uid(user_id, ev.bot_id, uid, ev.group_id)
         if code in (0, -2):
             await ScoreUser.switch_uid_by_game(user_id, ev.bot_id, uid)
+            record = recent.load(ref) if ref else {}
+            if record.get("panel"):
+                return await save_pending(bot, ev, record, is_group)
+            if record:
+                return await rerun(bot, ev, ref)
         msg_map = {
             0: f"分析UID[{uid}]绑定成功！",
             -1: f"分析UID[{uid}]位数不正确或为空！",
@@ -163,18 +173,23 @@ async def score_user_bind(bot: Bot, ev: Event):
     return await bot.send(_format_msg(msg_map.get(data, "删除失败，请稍后再试"), is_group), at_sender=is_group)
 
 
-@sv_score_setting.on_regex(r"^分析[设設]置\s*(?:语言|語言)\s*(?P<lang>\S+)$", block=True)
+@sv_score_setting.on_regex(
+    rf"^分析[设設]置\s*(?:语言|語言)\s*(?P<lang>[^\s#]*)\s*(?P<ref>{REF_PATTERN})?$", block=True
+)
 async def score_set_language(bot: Bot, ev: Event):
     is_group = ev.group_id is not None
-    from ..utils.database.models import ScoreLangSettings
-
-    VALID_LANGS = {"chs", "cht", "en", "jp", "kr"}
     lang = (ev.regex_dict.get("lang") or "").strip().lower()
-    if lang not in VALID_LANGS:
-        msg = f"[分析] 语言设置参数无效\n可选: {', '.join(sorted(VALID_LANGS))}"
+    ref = ev.regex_dict.get("ref") or ""
+    if not lang and has_buttons(ev):
+        buttons = [ScoreButton(name, f"分析设置语言{code} {ref}".strip()) for code, name in LANGS.items()]
+        return await bot.send_option(_format_msg("选择语言 | Language", is_group), buttons, at_sender=is_group)
+    if lang not in LANGS:
+        msg = f"[分析] 语言设置参数无效\n可选: {', '.join(sorted(LANGS))}"
         return await bot.send(_format_msg(msg, is_group), at_sender=is_group)
     db_value = "" if lang == "chs" else lang
     await ScoreLangSettings.set_lang(ev.user_id, db_value)
+    if ref and await rerun(bot, ev, ref):
+        return
     msg = f"[分析] 语言已设置为 {lang}"
     return await bot.send(_format_msg(msg, is_group), at_sender=is_group)
 
@@ -206,6 +221,7 @@ async def score_set_role_info(bot: Bot, ev: Event):
         return await bot.send(_format_msg(alias_error, is_group), at_sender=is_group)
     raw_name = ev.regex_dict.get("role") if isinstance(ev.regex_dict, dict) else None
     raw_info = ev.regex_dict.get("info") if isinstance(ev.regex_dict, dict) else None
+    raw_info, ref = split_ref(raw_info or "")
     if not raw_name or not raw_info:
         return await bot.send(_format_msg("请提供角色名", is_group), at_sender=is_group)
     resolved = _resolve_char_name(raw_name.strip())
@@ -257,7 +273,12 @@ async def score_set_role_info(bot: Bot, ev: Event):
     data = _load_char_info(char_info_path)
     data[resolved] = info
     _save_char_info(char_info_path, data)
-    return await bot.send(_format_msg(f"已设置{resolved}信息", is_group), at_sender=is_group)
+    if ref and await rerun(bot, ev, ref, "分析"):
+        return
+    buttons = []
+    if (char_info_path.parent / f"{resolved}.source.json").exists():
+        buttons.append(ScoreButton(label("redo", await ScoreLangSettings.get_lang(ev.user_id)), f"分析{resolved}"))
+    return await bot.send_option(_format_msg(f"已设置{resolved}信息", is_group), buttons, at_sender=is_group)
 
 
 @sv_score_setting.on_regex(

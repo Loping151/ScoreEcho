@@ -105,6 +105,14 @@
         "need_admin": false
       },
       {
+        "name": "重算面板",
+        "desc": "用已保存的原图按新配置重算",
+        "eg": "分析长离",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": false
+      },
+      {
         "name": "查看面板",
         "desc": "查看面板",
         "eg": "分析长离面板",
